@@ -100,13 +100,142 @@ foreach (var withModuleToken in new[] { false, true })
     });
 }
 
-foreach (var version in new[] { 38, 104, 105, 106, 107, 110 })
+foreach (var version in new[] { 38, 104, 105, 106, 107, 110, 112 })
 {
     Check($"empty v{version} sections", () =>
     {
         using var metadata = Parse(new Fixture(version).Build());
         Equal((double)version, metadata.Version);
         Equal(0, metadata.methodDefs.Length);
+    });
+}
+
+foreach (var version in new[] { 38, 39, 104, 105, 106, 107, 108, 109, 110, 111 })
+{
+    Check($"v{version} keeps inline method and parameter types", () =>
+    {
+        var fixture = new Fixture(version);
+        fixture.Add("interfaceOffsets", 1, w => w.Write(new byte[6]));
+        fixture.Add("methods", 1, w =>
+        {
+            w.Write(15U);
+            w.Write((byte)0);
+            w.Write((ushort)310);
+            w.Write(0x08000009);
+            WriteIndex(w, 0, version == 38 ? 4 : 1);
+            w.Write(byte.MaxValue);
+            if (version < 110) w.Write(0x06000002U);
+            w.Write((ushort)0x96);
+            w.Write((ushort)0x4100);
+            w.Write(ushort.MaxValue);
+            w.Write((ushort)1);
+        });
+        fixture.Add("parameters", 1, w =>
+        {
+            w.Write(42U);
+            w.Write(0x0800000AU);
+            w.Write((ushort)520);
+        });
+        using var metadata = Parse(fixture.Build());
+        var method = metadata.methodDefs.Single();
+        Equal(310, method.returnType);
+        Equal(0x08000009, method.returnParameterToken);
+        Equal(version < 110 ? 0x06000002U : 0U, method.token);
+        Equal((ushort)0x4100, method.iflags);
+        Equal((ushort)1, method.parameterCount);
+        Equal(520, metadata.parameterDefs.Single().typeIndex);
+        Equal(0x0800000AU, metadata.parameterDefs.Single().token);
+    });
+}
+
+Check("v112 shared signatures retain separate parameter names and tokens", () =>
+{
+    using var metadata = Parse(SignatureFixture().Build());
+    Equal(1, metadata.header.typeExplicitSizes.count);
+    Equal(2, metadata.methodDefs.Length);
+    Equal(310, metadata.methodDefs[0].returnType);
+    Equal((ushort)1, metadata.methodDefs[1].parameterCount);
+    Equal((ushort)0x100, metadata.methodDefs[0].iflags);
+    Equal(0x08000001, metadata.methodDefs[0].returnParameterToken);
+    Equal(310, metadata.parameterDefs[0].typeIndex);
+    Equal(520, metadata.parameterDefs[1].typeIndex);
+    Equal(520, metadata.parameterDefs[2].typeIndex);
+    Equal(42U, metadata.parameterDefs[2].nameIndex);
+    Equal(0x08000003U, metadata.parameterDefs[2].token);
+});
+
+Check("v112 signature offset must stay inside methodSigs", () =>
+    Reject(SignatureFixture(5).Build(), "Invalid methodSigs offset"));
+
+Check("v112 truncated signature cannot consume the next section", () =>
+{
+    var fixture = SignatureFixture();
+    var bytes = fixture.Build();
+    WriteInt(bytes, fixture.HeaderOffset("methodSigs") + 4, 4);
+    Reject(bytes, "Invalid methodSigs parameter count");
+});
+
+Check("v112 parameter range cannot extend past the name table", () =>
+    Reject(SignatureFixture(secondStart: 3).Build(), "Invalid parameter range"));
+
+Check("v112 stripped parameter names keep the original indices intact", () =>
+{
+    using var metadata = Parse(SignatureFixture(secondStart: byte.MaxValue).Build());
+    Equal(1, metadata.methodDefs[0].parameterStart);
+    Equal(3, metadata.methodDefs[1].parameterStart);
+    Equal(42U, metadata.parameterDefs[2].nameIndex);
+    Equal(520, metadata.parameterDefs[3].typeIndex);
+    Equal(string.Empty, metadata.GetStringFromIndex(metadata.parameterDefs[3].nameIndex));
+});
+
+foreach (var width in new[] { 1, 2, 4 })
+{
+    Check($"v112 nonzero signature offset and 128 parameters, width {width}", () =>
+    {
+        var fixture = new Fixture(112);
+        fixture.Add("interfaceOffsets", 1, w => w.Write(new byte[width + 4]));
+        fixture.Add("methodSigs", 2, w =>
+        {
+            WriteIndex(w, 1, width);
+            w.Write((byte)0);
+            WriteIndex(w, 2, width);
+            w.Write((byte)0x80);
+            w.Write((byte)0x80);
+            for (var i = 0; i < 128; i++) WriteIndex(w, i + 3, width);
+        });
+        fixture.Add("methods", 2, w =>
+        {
+            foreach (var offset in new[] { 0, width + 1 })
+            {
+                w.Write(0U);
+                w.Write((byte)0);
+                w.Write(offset == 0 ? byte.MaxValue : (byte)0);
+                w.Write(byte.MaxValue);
+                w.Write(new byte[6]); // flags, iflags, slot
+                w.Write(offset);
+            }
+        });
+        fixture.Add("parameters", 128, w => w.Write(new byte[128 * 4]));
+        using var metadata = Parse(fixture.Build());
+        Equal(-1, metadata.methodDefs[0].parameterStart);
+        Equal((ushort)0, metadata.methodDefs[0].parameterCount);
+        Equal(2, metadata.methodDefs[1].returnType);
+        Equal((ushort)128, metadata.methodDefs[1].parameterCount);
+        Equal(130, metadata.parameterDefs[127].typeIndex);
+    });
+}
+
+foreach (var prefix in new byte[] { 0x80, 0xC0, 0xE8 })
+{
+    Check($"v112 rejects truncated or invalid parameter count 0x{prefix:X}", () =>
+    {
+        var fixture = SignatureFixture();
+        var bytes = fixture.Build();
+        var header = fixture.HeaderOffset("methodSigs");
+        var start = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(header));
+        bytes[start + 2] = prefix;
+        WriteInt(bytes, header + 4, 3);
+        Reject(bytes, "Invalid methodSigs parameter count");
     });
 }
 
@@ -143,6 +272,21 @@ if (args.Length > 0)
         Equal(0xCBB2UL, metadata.rgctxEntries[0]._data);
     });
 }
+if (args.Length > 1)
+{
+    Check("real v112 sample", () =>
+    {
+        using var metadata = Parse(File.ReadAllBytes(args[1]));
+        Equal(112d, metadata.Version);
+        Equal(138, metadata.imageDefs.Length);
+        Equal(18652, metadata.typeDefs.Length);
+        Equal(124776, metadata.methodDefs.Length);
+        Equal(32705, metadata.methodDefs.Select(m => m.methodSigOffset).Distinct().Count());
+        Equal(132526, metadata.methodDefs.Sum(m => (int)m.parameterCount));
+        Equal(3, metadata.generatedMethodTokens.Length);
+        Equal(0, metadata.methodDefs.Count(m => m.token == 0 || m.returnType < 0));
+    });
+}
 Console.WriteLine($"{passed} regression checks passed.");
 
 static Metadata Parse(byte[] bytes) => new(new MemoryStream(bytes));
@@ -174,6 +318,35 @@ static void WriteIndex(BinaryWriter writer, int value, int width)
     if (width == 1) writer.Write(unchecked((byte)value));
     else if (width == 2) writer.Write(unchecked((ushort)value));
     else writer.Write(value);
+}
+
+static Fixture SignatureFixture(int offset = 0, byte secondStart = 2)
+{
+    var fixture = new Fixture(112);
+    fixture.Add("interfaceOffsets", 1, w => w.Write(new byte[6])); // 16-bit type indices
+    fixture.Add("typeExplicitSizes", 1, w => w.Write(new byte[5]));
+    fixture.Add("methodSigs", 1, w =>
+    {
+        w.Write((ushort)310);
+        w.Write((byte)1);
+        w.Write((ushort)520);
+    });
+    fixture.Add("methods", 2, w =>
+    {
+        for (var i = 0; i < 2; i++)
+        {
+            w.Write(i);
+            w.Write((byte)0); // declaring type
+            w.Write(i == 0 ? (byte)1 : secondStart);
+            w.Write(byte.MaxValue); // no generic container
+            w.Write((ushort)0);
+            w.Write((ushort)(i == 0 ? 0x4100 : 0));
+            w.Write(ushort.MaxValue);
+            w.Write(offset);
+        }
+    });
+    fixture.Add("parameters", 3, w => { w.Write(0); w.Write(21); w.Write(42); });
+    return fixture;
 }
 
 static Fixture PackedFixture(int width, bool withAdjustor)
@@ -234,7 +407,9 @@ sealed class Fixture
     public Fixture(int version)
     {
         this.version = version;
+        if (version == 112) sections.Insert(5, "methodSigs");
         if (version >= 104) sections.Add("typeInlineArrays");
+        if (version == 112) sections.Add("typeExplicitSizes");
         sections.AddRange(new[] { "images", "assemblies", "fieldRefs", "referencedAssemblies", "attributeData",
             "attributeDataRanges", "unresolvedIndirectCallParameterTypes", "unresolvedIndirectCallParameterRanges",
             "windowsRuntimeTypeNames", "windowsRuntimeStrings", "exportedTypeDefinitions" });

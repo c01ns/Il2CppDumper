@@ -118,6 +118,8 @@ namespace Il2CppDumper
         public Il2CppSectionMetadata events; // Il2CppEventDefinition
         [Version(Min = 38)]
         public Il2CppSectionMetadata properties; // Il2CppPropertyDefinition
+        [Version(Min = 112, Max = 112)]
+        public Il2CppSectionMetadata methodSigs;
         [Version(Min = 38)]
         public Il2CppSectionMetadata methods; // Il2CppMethodDefinition
         [Version(Min = 38)]
@@ -150,6 +152,8 @@ namespace Il2CppDumper
         public Il2CppSectionMetadata typeDefinitions; // Il2CppTypeDefinition
         [Version(Min = 104)]
         public Il2CppSectionMetadata typeInlineArrays;
+        [Version(Min = 112, Max = 112)]
+        public Il2CppSectionMetadata typeExplicitSizes;
         [Version(Min = 38)]
         public Il2CppSectionMetadata images; // Il2CppImageDefinition
         [Version(Min = 38)]
@@ -348,8 +352,9 @@ namespace Il2CppDumper
     {
         public uint nameIndex;
         public int declaringType;
+        [Version(Max = 111)]
         public int returnType;
-        [Version(Min = 31)]
+        [Version(Min = 31, Max = 111)]
         public int returnParameterToken;
         public int parameterStart;
         [Version(Max = 24)]
@@ -370,15 +375,20 @@ namespace Il2CppDumper
         public ushort flags;
         public ushort iflags;
         public ushort slot;
+        [Version(Max = 111)]
         public ushort parameterCount;
+        [Version(Min = 112, Max = 112)]
+        public int methodSigOffset;
     }
 
     public class Il2CppParameterDefinition
     {
         public uint nameIndex;
+        [Version(Max = 111)]
         public uint token;
         [Version(Max = 24)]
         public int customAttributeIndex;
+        [Version(Max = 111)]
         public int typeIndex;
     }
 

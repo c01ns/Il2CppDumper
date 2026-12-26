@@ -114,6 +114,8 @@ namespace Il2CppDumper
                 typeDefs = ReadMetadataClassArray<Il2CppTypeDefinition>(header.typeDefinitions);
                 methodDefs = ReadMetadataClassArray<Il2CppMethodDefinition>(header.methods);
                 parameterDefs = ReadMetadataClassArray<Il2CppParameterDefinition>(header.parameters);
+                if (Version == 112)
+                    ReadMethodSignaturesV112();
                 fieldDefs = ReadMetadataClassArray<Il2CppFieldDefinition>(header.fields);
             }
             else
@@ -345,9 +347,11 @@ namespace Il2CppDumper
             if (typeof(T) == typeof(Il2CppTypeDefinition))
                 return (T)(object)ReadTypeDefinition();
             if (typeof(T) == typeof(Il2CppMethodDefinition))
-                return (T)(object)ReadMethodDefinition();
+                return (T)(object)(Version == 112 ? ReadMethodDefinitionV112() : ReadMethodDefinition());
             if (typeof(T) == typeof(Il2CppParameterDefinition))
-                return (T)(object)ReadParameterDefinition();
+                return (T)(object)(Version == 112
+                    ? new Il2CppParameterDefinition { nameIndex = ReadUInt32() }
+                    : ReadParameterDefinition());
             if (typeof(T) == typeof(Il2CppFieldDefinition))
                 return (T)(object)ReadFieldDefinition();
             if (typeof(T) == typeof(Il2CppFieldDefaultValue))
@@ -397,6 +401,7 @@ namespace Il2CppDumper
                 strings = ReadClass<Il2CppSectionMetadata>(),
                 events = ReadClass<Il2CppSectionMetadata>(),
                 properties = ReadClass<Il2CppSectionMetadata>(),
+                methodSigs = Version == 112 ? ReadClass<Il2CppSectionMetadata>() : null,
                 methods = ReadClass<Il2CppSectionMetadata>(),
                 parameterDefaultValues = ReadClass<Il2CppSectionMetadata>(),
                 fieldDefaultValues = ReadClass<Il2CppSectionMetadata>(),
@@ -415,6 +420,8 @@ namespace Il2CppDumper
             };
             if (Version >= 104)
                 result.typeInlineArrays = ReadClass<Il2CppSectionMetadata>();
+            if (Version == 112)
+                result.typeExplicitSizes = ReadClass<Il2CppSectionMetadata>();
             result.images = ReadClass<Il2CppSectionMetadata>();
             result.assemblies = ReadClass<Il2CppSectionMetadata>();
             result.fieldRefs = ReadClass<Il2CppSectionMetadata>();
@@ -513,13 +520,18 @@ namespace Il2CppDumper
             return section != null && section.count > 0 ? section.sectionSize / section.count : fallback;
         }
 
-        private void ValidateMetadataSection(Il2CppSectionMetadata section, string name, int itemSize)
+        private void ValidateSectionBounds(Il2CppSectionMetadata section, string name)
         {
             if (section.offset < 0 || section.sectionSize < 0 || section.count < 0 ||
                 (ulong)section.offset + (ulong)section.sectionSize > Length)
             {
                 throw new InvalidDataException($"Metadata section {name} is outside the file: offset 0x{section.offset:X}, size {section.sectionSize}, count {section.count}, file size {Length}.");
             }
+        }
+
+        private void ValidateMetadataSection(Il2CppSectionMetadata section, string name, int itemSize)
+        {
+            ValidateSectionBounds(section, name);
             if (itemSize < 0 || (long)section.count * itemSize != section.sectionSize)
             {
                 throw new InvalidDataException($"Metadata v{Version} section {name} has an unsupported layout: offset 0x{section.offset:X}, size {section.sectionSize}, count {section.count}, expected item size {itemSize}.");
@@ -627,6 +639,102 @@ namespace Il2CppDumper
             token = ReadUInt32(),
             typeIndex = ReadMetadataIndex(typeIndexSize)
         };
+
+        private Il2CppMethodDefinition ReadMethodDefinitionV112() => new()
+        {
+            nameIndex = ReadUInt32(),
+            declaringType = ReadMetadataIndex(typeDefinitionIndexSize),
+            parameterStart = ReadMetadataIndex(parameterIndexSize),
+            genericContainerIndex = ReadMetadataIndex(genericContainerIndexSize),
+            flags = ReadUInt16(),
+            iflags = ReadUInt16(),
+            slot = ReadUInt16(),
+            methodSigOffset = ReadInt32()
+        };
+
+        private void ReadMethodSignaturesV112()
+        {
+            // v112 shares variable-length signatures between methods. The parameter
+            // table still supplies names and the indices used by default values.
+            const int hasReturnParameter = 0x4000;
+            const int parameterToken = 0x08000000;
+            var section = header.methodSigs;
+            ValidateSectionBounds(section, nameof(header.methodSigs));
+            ValidateSectionBounds(header.typeExplicitSizes, nameof(header.typeExplicitSizes));
+            var end = (ulong)section.offset + (ulong)section.sectionSize;
+            List<Il2CppParameterDefinition> unnamed = null;
+            foreach (var method in methodDefs)
+            {
+                if (method.methodSigOffset < 0 || method.methodSigOffset >= section.sectionSize - typeIndexSize)
+                    throw new InvalidDataException($"Invalid methodSigs offset {method.methodSigOffset}.");
+                Position = (ulong)section.offset + (ulong)method.methodSigOffset;
+                method.returnType = ReadMetadataIndex(typeIndexSize);
+                var count = ReadSignatureParameterCount(end);
+                method.parameterCount = count;
+                var start = method.parameterStart;
+                if (start < -1 || (start >= 0 && (long)start + count > parameterDefs.Length))
+                    throw new InvalidDataException($"Invalid parameter range at methodSigs offset {method.methodSigOffset}: start {start}, count {count}.");
+
+                // A return parameter, when present, occupies the row just before start.
+                method.returnParameterToken = parameterToken;
+                if ((method.iflags & hasReturnParameter) != 0)
+                {
+                    method.iflags = (ushort)(method.iflags & ~hasReturnParameter);
+                    if (start <= 0)
+                        throw new InvalidDataException($"Invalid return parameter index {start}.");
+                    method.returnParameterToken |= start;
+                    parameterDefs[start - 1].token = (uint)method.returnParameterToken;
+                    parameterDefs[start - 1].typeIndex = method.returnType;
+                }
+                // Stripped names can leave only the signature. Append synthetic rows
+                // so existing default-value and custom-attribute indices stay intact.
+                if (start == -1 && count != 0)
+                {
+                    unnamed ??= new List<Il2CppParameterDefinition>();
+                    method.parameterStart = checked(parameterDefs.Length + unnamed.Count);
+                    for (var i = 0; i < count; i++)
+                        unnamed.Add(new Il2CppParameterDefinition
+                        {
+                            nameIndex = uint.MaxValue,
+                            token = parameterToken,
+                            typeIndex = ReadMetadataIndex(typeIndexSize)
+                        });
+                    continue;
+                }
+                for (var i = 0; i < count; i++)
+                {
+                    var parameter = parameterDefs[start + i];
+                    parameter.token = (uint)(parameterToken | (start + i + 1));
+                    parameter.typeIndex = ReadMetadataIndex(typeIndexSize);
+                }
+            }
+            if (unnamed != null)
+            {
+                var first = parameterDefs.Length;
+                Array.Resize(ref parameterDefs, checked(first + unnamed.Count));
+                unnamed.CopyTo(parameterDefs, first);
+            }
+        }
+
+        private ushort ReadSignatureParameterCount(ulong end)
+        {
+            // Check the compressed prefix before decoding so a truncated count
+            // cannot read bytes from the following methods section.
+            var offset = Position;
+            var prefix = ReadByte();
+            uint count = prefix;
+            if (prefix >= 0x80)
+            {
+                var width = prefix < 0xC0 ? 2UL : prefix < 0xE0 ? 4UL : 0UL;
+                if (width == 0 || offset + width > end)
+                    throw new InvalidDataException($"Invalid methodSigs parameter count at 0x{offset:X}.");
+                Position = offset;
+                count = ReadCompressedUInt32();
+            }
+            if (count > ushort.MaxValue || Position + (ulong)count * (ulong)typeIndexSize > end)
+                throw new InvalidDataException($"Invalid methodSigs parameter count {count} at 0x{offset:X}.");
+            return (ushort)count;
+        }
 
         private Il2CppFieldDefinition ReadFieldDefinition() => new()
         {
@@ -1110,9 +1218,13 @@ namespace Il2CppDumper
                         + fieldIndexSize + methodIndexSize + eventIndexSize + propertyIndexSize + nestedTypeIndexSize
                         + interfacesIndexSize + 4 + interfacesIndexSize + 16 + 4 + (Version < 110 ? 4 : 0);
                 if (type == typeof(Il2CppMethodDefinition))
+                {
+                    if (Version == 112)
+                        return 4 + typeDefinitionIndexSize + parameterIndexSize + genericContainerIndexSize + 6 + 4;
                     return 4 + typeDefinitionIndexSize + typeIndexSize + 4 + parameterIndexSize + genericContainerIndexSize + (Version < 110 ? 4 : 0) + 8;
+                }
                 if (type == typeof(Il2CppParameterDefinition))
-                    return 4 + 4 + typeIndexSize;
+                    return Version == 112 ? 4 : 4 + 4 + typeIndexSize;
                 if (type == typeof(Il2CppFieldDefinition))
                     return 4 + typeIndexSize + (Version < 110 ? 4 : 0);
                 if (type == typeof(Il2CppFieldDefaultValue))
